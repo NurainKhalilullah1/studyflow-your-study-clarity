@@ -14,11 +14,18 @@ const firebaseConfig = {
   appId: import.meta.env.VITE_FIREBASE_APP_ID,
 };
 
+const hasFirebaseConfig = Boolean(
+  firebaseConfig.apiKey && firebaseConfig.projectId && firebaseConfig.appId
+);
+
 // Prevent duplicate app initialization (e.g. during hot reload)
-const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
+const app = hasFirebaseConfig
+  ? (getApps().length ? getApp() : initializeApp(firebaseConfig))
+  : null;
 
 // getMessaging() is only available in browser environments that support it
 export const getFirebaseMessaging = async () => {
+  if (!app) return null;
   const supported = await isSupported();
   if (!supported) return null;
   return getMessaging(app);

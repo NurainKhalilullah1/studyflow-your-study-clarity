@@ -13,6 +13,15 @@ const BRAND_DARK = "#4F46E5";
 const BRAND_LIGHT = "#EDE9FE";
 const APP_URL = Deno.env.get("APP_URL") || "https://www.nexgenu.cyou";
 
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 // ── Shared email wrapper ──────────────────────────────────────────────────
 function buildEmail(
   subject: string,
@@ -25,12 +34,17 @@ function buildEmail(
   footer?: string,
   unsubToken?: string
 ) {
+  const safeSubject = escapeHtml(subject);
+  const safeHeaderTitle = escapeHtml(headerTitle);
+  const safeHeaderSubtitle = headerSubtitle ? escapeHtml(headerSubtitle) : "";
+  const safeCtaText = ctaText ? escapeHtml(ctaText) : "";
+  const safeFooter = escapeHtml(footer ?? "© 2026 StudyFlow · Helping students learn smarter");
   return `<!DOCTYPE html>
 <html>
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>${subject}</title>
+  <title>${safeSubject}</title>
 </head>
 <body style="margin:0;padding:0;background:#f4f4f7;font-family:Inter,'Segoe UI',Arial,sans-serif;">
   <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f4f4f7;padding:32px 0;">
@@ -38,17 +52,17 @@ function buildEmail(
       <table role="presentation" width="600" style="max-width:600px;width:100%;background:#fff;border-radius:16px;overflow:hidden;box-shadow:0 4px 24px rgba(0,0,0,0.08);">
         <tr><td style="background:${headerBg};padding:36px 40px;text-align:center;">
           <h1 style="margin:0 0 4px;color:#fff;font-size:26px;font-weight:700;">✦ StudyFlow</h1>
-          <p style="margin:4px 0 0;color:rgba(255,255,255,0.95);font-size:16px;font-weight:600;">${headerTitle}</p>
-          ${headerSubtitle ? `<p style="margin:6px 0 0;color:rgba(255,255,255,0.8);font-size:14px;">${headerSubtitle}</p>` : ""}
+          <p style="margin:4px 0 0;color:rgba(255,255,255,0.95);font-size:16px;font-weight:600;">${safeHeaderTitle}</p>
+          ${safeHeaderSubtitle ? `<p style="margin:6px 0 0;color:rgba(255,255,255,0.8);font-size:14px;">${safeHeaderSubtitle}</p>` : ""}
         </td></tr>
         <tr><td style="padding:40px;color:#1a1a2e;">
           <div style="font-size:16px;line-height:1.75;color:#333;">${body}</div>
-          ${ctaText && ctaUrl ? `<div style="text-align:center;margin:32px 0;"><a href="${ctaUrl}" style="background:#6c47ff;color:#fff;text-decoration:none;padding:14px 32px;border-radius:8px;font-weight:600;font-size:15px;display:inline-block;">${ctaText}</a></div>` : ""}
+          ${safeCtaText && ctaUrl ? `<div style="text-align:center;margin:32px 0;"><a href="${escapeHtml(ctaUrl)}" style="background:#6c47ff;color:#fff;text-decoration:none;padding:14px 32px;border-radius:8px;font-weight:600;font-size:15px;display:inline-block;">${safeCtaText}</a></div>` : ""}
         </td></tr>
         <tr><td style="background:#f9f9fb;border-top:1px solid #e8e8ef;padding:24px 40px;text-align:center;">
-          <p style="margin:0;font-size:13px;color:#888;">${footer ?? "© 2026 StudyFlow · Helping students learn smarter"}</p>
+          <p style="margin:0;font-size:13px;color:#888;">${safeFooter}</p>
           <p style="margin:6px 0 0;font-size:12px;color:#aaa;">You received this because you have a StudyFlow account.</p>
-          ${unsubToken ? `<p style="margin:8px 0 0;font-size:12px;"><a href="${APP_URL}/unsubscribe?token=${unsubToken}" style="color:${BRAND};text-decoration:underline;">Unsubscribe from these emails</a></p>` : ""}
+          ${unsubToken ? `<p style="margin:8px 0 0;font-size:12px;"><a href="${APP_URL}/unsubscribe?token=${encodeURIComponent(unsubToken)}" style="color:${BRAND};text-decoration:underline;">Unsubscribe from these emails</a></p>` : ""}
         </td></tr>
       </table>
     </td></tr>
@@ -165,6 +179,8 @@ function htmlToPlainText(html: string): string {
 Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
 
+  let smtpTransporter: ReturnType<typeof nodemailer.createTransport> | null = null;
+
   try {
     const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
     const supabaseKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
@@ -175,21 +191,81 @@ Deno.serve(async (req: Request) => {
     const supabase = createClient(supabaseUrl, supabaseKey);
     const body = await req.json();
     const { type, userId, to, data } = body;
+    const normalizedType = String(type || "").toLowerCase().replace(/[-_]/g, "");
 
-    // ── Helper: send via Google SMTP (primary) or Resend (fallback) ─────────
-    const sendEmail = async (recipient: string, subject: string, html: string, text?: string) => {
-      const plainText = text || htmlToPlainText(html);
+    // ── Server-side authentication & role verification ─────────────────────
+    const authHeader = req.headers.get("authorization") || req.headers.get("Authorization") || "";
+    const bearerToken = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+    const isServiceRole = Boolean(bearerToken && bearerToken === supabaseKey);
 
-      // 1. Google SMTP via Nodemailer
-      if (gmailUser && gmailAppPassword) {
-        const transporter = nodemailer.createTransport({
+    let callerUserId: string | null = null;
+    let isAdmin = false;
+
+    if (!isServiceRole && bearerToken) {
+      const { data: authData } = await supabase.auth.getUser(bearerToken);
+      callerUserId = authData?.user?.id ?? null;
+      if (callerUserId) {
+        const { data: hasAdminRole } = await supabase.rpc("has_role", {
+          _user_id: callerUserId,
+          _role: "admin",
+        });
+        isAdmin = Boolean(hasAdminRole);
+      }
+    }
+
+    const adminOnlyTypes = new Set([
+      "broadcast",
+      "single",
+      "upgradeapproved",
+      "upgraderejected",
+      "reminder",
+      "tipfallback",
+    ]);
+    const userScopedTypes = new Set(["welcome", "studygroup", "upgraderequest"]);
+
+    if (adminOnlyTypes.has(normalizedType)) {
+      if (!isServiceRole && !isAdmin) {
+        return new Response(
+          JSON.stringify({ error: "Admin privileges are required to send this email." }),
+          { status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+        );
+      }
+    } else if (userScopedTypes.has(normalizedType)) {
+      if (!isServiceRole && !isAdmin && (!callerUserId || callerUserId !== userId)) {
+        return new Response(
+          JSON.stringify({ error: "Authentication required." }),
+          { status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+        );
+      }
+    }
+
+    // ── Single pooled SMTP transport reused across all emails in this call ──
+    const getSmtpTransporter = () => {
+      if (!smtpTransporter && gmailUser && gmailAppPassword) {
+        smtpTransporter = nodemailer.createTransport({
           service: "gmail",
+          pool: true,
+          maxConnections: 1,
+          maxMessages: 100,
+          connectionTimeout: 15000,
+          greetingTimeout: 15000,
+          socketTimeout: 20000,
           auth: {
             user: gmailUser,
             pass: gmailAppPassword,
           },
         });
+      }
+      return smtpTransporter;
+    };
 
+    // ── Helper: send via Google SMTP (primary) or Resend (fallback) ─────────
+    const sendEmail = async (recipient: string, subject: string, html: string, text?: string) => {
+      const plainText = text || htmlToPlainText(html);
+
+      // 1. Google SMTP via pooled Nodemailer transporter
+      const transporter = getSmtpTransporter();
+      if (transporter && gmailUser) {
         const info = await transporter.sendMail({
           from: `StudyFlow <${gmailUser}>`,
           replyTo: gmailUser,
@@ -271,8 +347,7 @@ Deno.serve(async (req: Request) => {
     };
 
     // ── Route by type ──────────────────────────────────────────────────────
-    let result: any = {};
-    const normalizedType = String(type || "").toLowerCase().replace(/[-_]/g, "");
+    let result: Record<string, unknown> = {};
 
     if (normalizedType === "welcome") {
       // 1. Welcome Email
@@ -371,7 +446,7 @@ Deno.serve(async (req: Request) => {
       const tier = data?.tier || "Pro";
       const note = data?.reason || data?.note || "";
       const noteSection = note
-        ? `<div style="background:#fee2e2;border-left:4px solid #ef4444;padding:12px 16px;border-radius:6px;margin:16px 0;color:#991b1b;font-size:14px;"><strong>Note from Admin:</strong> ${note}</div>`
+        ? `<div style="background:#fee2e2;border-left:4px solid #ef4444;padding:12px 16px;border-radius:6px;margin:16px 0;color:#991b1b;font-size:14px;"><strong>Note from Admin:</strong> ${escapeHtml(String(note))}</div>`
         : "";
 
       const tmpl = await loadTemplate("upgradeRejected");
@@ -429,41 +504,110 @@ Deno.serve(async (req: Request) => {
       result = await sendEmail(profile.email, `📚 Welcome to your Study Community group!`, html);
 
     } else if (normalizedType === "broadcast") {
-      // 6. Admin Broadcast to all active users
-      const { subject, message, wrap = true, headerTitle = "StudyFlow Announcement" } = data ?? {};
+      // 6. Admin Broadcast to all active users (supports batched pagination)
+      const {
+        subject,
+        message,
+        wrap = true,
+        isPlainText = false,
+        headerTitle = "StudyFlow Announcement",
+        offset,
+        limit,
+      } = data ?? {};
       if (!subject || !message) throw new Error("broadcast requires data.subject and data.message");
 
-      const { data: users } = await supabase
+      const { data: rawUsers, error: usersError } = await supabase
         .from("profiles")
         .select("id, full_name, email, email_opt_out")
-        .eq("email_opt_out", false)
-        .not("email", "is", null);
+        .or("email_opt_out.is.null,email_opt_out.eq.false")
+        .not("email", "is", null)
+        .order("id", { ascending: true });
+
+      if (usersError) {
+        throw new Error(`Failed to load recipients: ${usersError.message}`);
+      }
+
+      // Filter valid emails and deduplicate case-insensitively
+      const seenEmails = new Set<string>();
+      const eligibleUsers = (rawUsers ?? []).filter((u) => {
+        const cleaned = typeof u.email === "string" ? u.email.trim().toLowerCase() : "";
+        if (!cleaned || !cleaned.includes("@") || seenEmails.has(cleaned)) return false;
+        seenEmails.add(cleaned);
+        return true;
+      });
+
+      const total = eligibleUsers.length;
+      const startOffset = typeof offset === "number" && offset >= 0 ? Math.floor(offset) : 0;
+      const batchLimit = typeof limit === "number" && limit > 0
+        ? Math.min(Math.floor(limit), 25)
+        : 15;
+      const batch = eligibleUsers.slice(startOffset, startOffset + batchLimit);
 
       let sent = 0;
       let failed = 0;
-      for (const u of users ?? []) {
-        const name = u.full_name?.split(" ")[0] || "there";
+      const errorMessages = new Set<string>();
+      let fatalAuthError: string | null = null;
+
+      for (const u of batch) {
+        const recipientEmail = u.email!.trim();
+        const rawFirstName = u.full_name?.trim().split(/\s+/)[0] || "there";
+        const safeName = escapeHtml(rawFirstName);
         const unsubToken = getUnsubToken(u.id);
-        const personalised = message.replace(/\{\{name\}\}/g, name);
+        const formattedMessage = isPlainText
+          ? `<p style="white-space:pre-wrap;">${escapeHtml(String(message)).replace(/\{\{name\}\}/g, safeName)}</p>`
+          : String(message).replace(/\{\{name\}\}/g, safeName);
         const html = wrap
-          ? buildEmail(subject, "linear-gradient(135deg,#6c47ff 0%,#a78bfa 100%)", headerTitle, "", personalised, "Open StudyFlow", `${APP_URL}/dashboard`, undefined, unsubToken)
-          : personalised;
+          ? buildEmail(
+              String(subject),
+              "linear-gradient(135deg,#6c47ff 0%,#a78bfa 100%)",
+              String(headerTitle),
+              "",
+              formattedMessage,
+              "Open StudyFlow",
+              `${APP_URL}/dashboard`,
+              undefined,
+              unsubToken
+            )
+          : formattedMessage;
 
         try {
-          await sendEmail(u.email!, subject, html);
+          await sendEmail(recipientEmail, String(subject), html);
           sent++;
-        } catch (e) {
-          console.error(`Failed to send broadcast to ${u.email}:`, e);
+        } catch (e: unknown) {
+          const errMsg = e instanceof Error ? e.message : String(e);
+          console.error(`Failed to send broadcast to ${recipientEmail}:`, errMsg);
           failed++;
+          if (errorMessages.size < 5) errorMessages.add(errMsg);
+
+          // Fail fast if SMTP credentials or provider config are broken
+          if (/EAUTH|535|Invalid login|No email provider configured/i.test(errMsg)) {
+            fatalAuthError = errMsg;
+            break;
+          }
         }
       }
-      result = { sent, failed, total: (users ?? []).length };
+
+      if (fatalAuthError && sent === 0) {
+        throw new Error(`Email delivery failed: ${fatalAuthError}`);
+      }
+
+      const nextOffset = startOffset + batch.length;
+      result = {
+        sent,
+        failed,
+        processed: batch.length,
+        total,
+        nextOffset,
+        hasMore: nextOffset < total,
+        errors: Array.from(errorMessages),
+      };
 
     } else if (normalizedType === "single") {
       // 7. Single direct message
       if (!to) throw new Error("Missing 'to' for single email");
       const { subject, html, text } = data ?? {};
-      result = await sendEmail(to, subject, html, text);
+      if (!subject || (!html && !text)) throw new Error("Single email requires subject and body");
+      result = await sendEmail(String(to).trim(), String(subject), String(html || ""), text ? String(text) : undefined);
 
     } else if (normalizedType === "reminder") {
       // 8. Inactivity Streak Reminder (pg_cron)
@@ -471,7 +615,7 @@ Deno.serve(async (req: Request) => {
       const { data: inactiveUsers } = await supabase
         .from("profiles")
         .select("id, full_name, email, email_opt_out")
-        .eq("email_opt_out", false)
+        .or("email_opt_out.is.null,email_opt_out.eq.false")
         .not("email", "is", null);
 
       let sent = 0;
@@ -515,16 +659,16 @@ Deno.serve(async (req: Request) => {
       const { data: allProfiles } = await supabase
         .from("profiles")
         .select("id, full_name, email, email_opt_out")
-        .eq("email_opt_out", false)
+        .or("email_opt_out.is.null,email_opt_out.eq.false")
         .not("email", "is", null);
 
       const { data: pushUsers } = await supabase.from("push_tokens").select("user_id");
-      const pushedIds = new Set((pushUsers ?? []).map((r: any) => r.user_id));
+      const pushedIds = new Set((pushUsers ?? []).map((r: { user_id: string }) => r.user_id));
 
       let sent = 0;
       for (const u of allProfiles ?? []) {
-        if (pushedIds.has(u.id)) continue;
-        const name = u.full_name?.split(" ")[0] || "there";
+        if (pushedIds.has(u.id) || !u.email?.trim()) continue;
+        const name = escapeHtml(u.full_name?.split(" ")[0] || "there");
         const bodyText = `
           <h1 style="color:#1F1B4B;font-size:22px;font-weight:800;margin:0 0 8px;">Hi ${name}! Here's today's tip 💡</h1>
           <div style="background:${BRAND_LIGHT};border-radius:14px;padding:24px;margin:16px 0 24px;border-left:4px solid ${BRAND};">
@@ -536,8 +680,12 @@ Deno.serve(async (req: Request) => {
           </p>
         `;
         const html = buildEmail(`${tip.title} — today's tip`, "linear-gradient(135deg,#7C3AED 0%,#4F46E5 100%)", "Daily Study Tip", "", bodyText, "Open StudyFlow →", `${APP_URL}/dashboard`, undefined, getUnsubToken(u.id));
-        await sendEmail(u.email!, `${tip.title} — today's tip from StudyFlow`, html);
-        sent++;
+        try {
+          await sendEmail(u.email.trim(), `${tip.title} — today's tip from StudyFlow`, html);
+          sent++;
+        } catch (err) {
+          console.error(`Failed to send tip fallback to ${u.email}:`, err);
+        }
       }
       result = { sent, tip: tip.title };
 
@@ -554,5 +702,9 @@ Deno.serve(async (req: Request) => {
       status: 500,
       headers: { ...corsHeaders, "Content-Type": "application/json" },
     });
+  } finally {
+    if (smtpTransporter) {
+      smtpTransporter.close();
+    }
   }
 });

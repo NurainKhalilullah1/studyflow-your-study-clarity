@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { Mail, Lock, ArrowRight, Eye, EyeOff, ArrowLeft, ShieldCheck, RefreshCw, CheckCircle } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -78,6 +78,10 @@ const Auth = () => {
   const [codeSent, setCodeSent] = useState(false);
   const [resendCountdown, setResendCountdown] = useState(0);
 
+  // Synchronous guards preventing duplicate OTP dispatches across effects and submit handlers
+  const manualAuthInProgressRef = useRef(false);
+  const verificationLockRef = useRef<{ email: string; inFlight: boolean; sentAt: number } | null>(null);
+
   const { toast } = useToast();
   const navigate = useNavigate();
   const location = useLocation();
@@ -87,33 +91,66 @@ const Auth = () => {
   const triggerVerification = useCallback(async (
     targetEmail: string,
     purpose: "signin" | "signup" | "google_signin",
-    name?: string
+    name?: string,
+    options?: { force?: boolean }
   ) => {
-    setVerificationEmail(targetEmail);
+    const normalizedEmail = targetEmail.trim().toLowerCase();
+    if (!normalizedEmail) return;
+
+    const lock = verificationLockRef.current;
+    if (lock && lock.email === normalizedEmail) {
+      if (lock.inFlight) return;
+      if (!options?.force && Date.now() - lock.sentAt < RESEND_COOLDOWN * 1000) {
+        setVerificationEmail(normalizedEmail);
+        setVerificationPurpose(purpose);
+        setShowVerification(true);
+        return;
+      }
+    }
+
+    verificationLockRef.current = {
+      email: normalizedEmail,
+      inFlight: true,
+      sentAt: Date.now(),
+    };
+
+    setVerificationEmail(normalizedEmail);
     setVerificationPurpose(purpose);
     setOtpValue("");
     setOtpError("");
     setIsSendingCode(true);
     setShowVerification(true);
 
-    const result = await sendVerificationCode(targetEmail, purpose, name);
+    try {
+      const result = await sendVerificationCode(normalizedEmail, purpose, name);
 
-    setIsSendingCode(false);
-
-    if (!result.ok && !result.cooldown) {
-      toast({
-        title: "Couldn't send verification code",
-        description: result.error || "Please try again.",
-        variant: "destructive",
-      });
-    } else {
-      setCodeSent(true);
-      setResendCountdown(RESEND_COOLDOWN);
-      if (!result.cooldown) {
+      if (!result.ok && !result.cooldown) {
+        // Allow retry if the request genuinely failed
+        verificationLockRef.current = null;
         toast({
-          title: "Verification code sent!",
-          description: `Check your email: ${targetEmail}`,
+          title: "Couldn't send verification code",
+          description: result.error || "Please try again.",
+          variant: "destructive",
         });
+      } else {
+        verificationLockRef.current = {
+          email: normalizedEmail,
+          inFlight: false,
+          sentAt: Date.now(),
+        };
+        setCodeSent(true);
+        setResendCountdown(RESEND_COOLDOWN);
+        if (!result.cooldown) {
+          toast({
+            title: "Verification code sent!",
+            description: `Check your email: ${normalizedEmail}`,
+          });
+        }
+      }
+    } finally {
+      setIsSendingCode(false);
+      if (verificationLockRef.current?.email === normalizedEmail) {
+        verificationLockRef.current.inFlight = false;
       }
     }
   }, [sendVerificationCode, toast]);
@@ -121,7 +158,7 @@ const Auth = () => {
   // ── Redirect if fully verified ──────────────────────────────────────────────
   useEffect(() => {
     if (!loading && user && isSessionVerified && !showPasswordRecovery) {
-      const from = (location.state as any)?.from || "/dashboard";
+      const from = (location.state as { from?: string } | null)?.from || "/dashboard";
       navigate(from, { replace: true });
     }
   }, [user, loading, isSessionVerified, navigate, location.state, showPasswordRecovery]);
@@ -140,44 +177,48 @@ const Auth = () => {
     }
   }, [toast]);
 
-  // ── Google OAuth callback: user arrived, trigger OTP ─────────────────────
+  // ── Unified auto-trigger OTP for Google OAuth callback & unverified sessions ───
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const isGoogleCallback = params.get("google_callback") === "true";
-
-    if (isGoogleCallback && user && !isSessionVerified && !showVerification) {
-      const userEmail = user.email || "";
-      const userName = user.user_metadata?.full_name || user.user_metadata?.name || "";
-      triggerVerification(userEmail, "google_signin", userName);
-      // Clean up the URL
-      window.history.replaceState({}, "", "/auth");
+    if (
+      loading ||
+      !user ||
+      isSessionVerified ||
+      showVerification ||
+      showPasswordRecovery ||
+      showForgotPassword ||
+      manualAuthInProgressRef.current
+    ) {
+      return;
     }
-  }, [user, isSessionVerified, showVerification, triggerVerification]);
 
-  // ── Auto-trigger OTP verification for authenticated unverified sessions ───
-  useEffect(() => {
-    const state = location.state as any;
-    const isPending = state?.pendingVerification;
     const isPendingRecovery =
       sessionStorage.getItem("studyflow_pending_recovery") === "true" ||
       window.location.href.includes("type=recovery") ||
       window.location.hash.includes("type=recovery") ||
       window.location.search.includes("type=recovery");
 
-    if (
-      !loading &&
-      user &&
-      !isSessionVerified &&
-      !showVerification &&
-      !showPasswordRecovery &&
-      !showForgotPassword &&
-      !isPendingRecovery
-    ) {
-      const userEmail = user.email || "";
-      const userName = user.user_metadata?.full_name || user.user_metadata?.name || "";
-      const purpose = isPending ? "signin" : (user.app_metadata?.provider === "google" ? "google_signin" : "signin");
-      triggerVerification(userEmail, purpose, userName);
+    if (isPendingRecovery) return;
+
+    const params = new URLSearchParams(window.location.search);
+    const isGoogleCallback = params.get("google_callback") === "true";
+    const state = location.state as { pendingVerification?: boolean } | null;
+    const isPending = state?.pendingVerification;
+
+    const userEmail = user.email || "";
+    const userName = user.user_metadata?.full_name || user.user_metadata?.name || "";
+    const purpose: "signin" | "signup" | "google_signin" = isGoogleCallback
+      ? "google_signin"
+      : isPending
+        ? "signin"
+        : user.app_metadata?.provider === "google"
+          ? "google_signin"
+          : "signin";
+
+    if (isGoogleCallback) {
+      window.history.replaceState({}, "", "/auth");
     }
+
+    triggerVerification(userEmail, purpose, userName);
   }, [location.state, loading, user, isSessionVerified, showVerification, showPasswordRecovery, showForgotPassword, triggerVerification]);
 
   // ── Detect Password Recovery mode from URL (hash, search, location) or Auth event ──
@@ -286,10 +327,10 @@ const Auth = () => {
 
   // ── Handle resend ─────────────────────────────────────────────────────────
   const handleResend = async () => {
-    if (resendCountdown > 0) return;
+    if (resendCountdown > 0 || isSendingCode) return;
     setOtpValue("");
     setOtpError("");
-    await triggerVerification(verificationEmail, verificationPurpose);
+    await triggerVerification(verificationEmail, verificationPurpose, undefined, { force: true });
   };
 
   // ── Handle OTP submission ─────────────────────────────────────────────────
@@ -336,45 +377,47 @@ const Auth = () => {
       return;
     }
 
-    if (isLogin) {
-      const { error } = await signIn(email, password);
-      if (error) {
-        toast({
-          title: "Sign in failed",
-          description: error.message,
-          variant: "destructive",
-        });
-        setIsLoading(false);
-        return;
-      }
-      // Successful sign-in — send OTP
-      await triggerVerification(email, "signin");
-    } else {
-      const { error } = await signUp(email, password);
-      if (error) {
-        toast({
-          title: "Sign up failed",
-          description: error.message,
-          variant: "destructive",
-        });
-        setIsLoading(false);
-        return;
-      }
-
-      // Fire async welcome email (fire-and-forget)
-      supabase.auth.getUser().then(({ data: { user } }) => {
-        if (user?.id) {
-          supabase.functions.invoke("send-email", {
-            body: { type: "welcome", userId: user.id },
-          }).catch(() => {/* silently ignore */});
+    manualAuthInProgressRef.current = true;
+    try {
+      if (isLogin) {
+        const { error } = await signIn(email, password);
+        if (error) {
+          toast({
+            title: "Sign in failed",
+            description: error.message,
+            variant: "destructive",
+          });
+          return;
         }
-      });
+        // Successful sign-in — send OTP once
+        await triggerVerification(email, "signin");
+      } else {
+        const { error } = await signUp(email, password);
+        if (error) {
+          toast({
+            title: "Sign up failed",
+            description: error.message,
+            variant: "destructive",
+          });
+          return;
+        }
 
-      // Send OTP for sign-up verification
-      await triggerVerification(email, "signup");
+        // Fire async welcome email (fire-and-forget)
+        supabase.auth.getUser().then(({ data: { user: signedUpUser } }) => {
+          if (signedUpUser?.id) {
+            supabase.functions.invoke("send-email", {
+              body: { type: "welcome", userId: signedUpUser.id },
+            }).catch(() => {/* silently ignore */});
+          }
+        });
+
+        // Send OTP once for sign-up verification
+        await triggerVerification(email, "signup");
+      }
+    } finally {
+      manualAuthInProgressRef.current = false;
+      setIsLoading(false);
     }
-
-    setIsLoading(false);
   };
 
   const handleForgotPassword = async (e: React.FormEvent) => {
@@ -418,6 +461,7 @@ const Auth = () => {
   const handleGoogleSignIn = async () => {
     setIsLoading(true);
     clearErrors();
+    manualAuthInProgressRef.current = true;
     try {
       const { error } = await signInWithGoogle();
       if (error) {
@@ -426,7 +470,6 @@ const Auth = () => {
           description: error.message,
           variant: "destructive",
         });
-        setIsLoading(false);
         return;
       }
 
@@ -435,7 +478,7 @@ const Auth = () => {
       const { data: { user: currentUser } } = await supabase.auth.getUser();
       if (currentUser?.email) {
         if (checkIsVerified(currentUser.id)) {
-          const from = (location.state as any)?.from || "/dashboard";
+          const from = (location.state as { from?: string } | null)?.from || "/dashboard";
           navigate(from, { replace: true });
           return;
         }
@@ -443,14 +486,16 @@ const Auth = () => {
         const userName = currentUser.user_metadata?.full_name || currentUser.user_metadata?.name || "";
         await triggerVerification(currentUser.email, "google_signin", userName);
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error("Google sign in error:", err);
+      const message = err instanceof Error ? err.message : "An unexpected error occurred";
       toast({
         title: "❌ Google sign in failed",
-        description: err.message || "An unexpected error occurred",
+        description: message,
         variant: "destructive",
       });
     } finally {
+      manualAuthInProgressRef.current = false;
       setIsLoading(false);
     }
   };
@@ -532,11 +577,17 @@ const Auth = () => {
             <button
               type="button"
               onClick={async () => {
+                manualAuthInProgressRef.current = true;
+                verificationLockRef.current = null;
                 setShowVerification(false);
                 setOtpValue("");
                 setOtpError("");
-                if (verificationPurpose === "google_signin") {
-                  await signOut();
+                try {
+                  if (user && !isSessionVerified) {
+                    await signOut();
+                  }
+                } finally {
+                  manualAuthInProgressRef.current = false;
                 }
               }}
               className="flex items-center gap-2 text-muted-foreground hover:text-foreground transition-colors mb-6"

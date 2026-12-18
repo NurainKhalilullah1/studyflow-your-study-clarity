@@ -32,13 +32,37 @@ interface AdminUpgradeRequest {
   reviewed_at: string | null;
 }
 
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+async function extractFunctionErrorMessage(error: unknown): Promise<string> {
+  const errObj = error as { message?: string; context?: { json?: () => Promise<Record<string, unknown>> } };
+  try {
+    if (errObj?.context && typeof errObj.context.json === "function") {
+      const payload = await errObj.context.json();
+      if (typeof payload?.error === "string" && payload.error.trim()) {
+        return payload.error;
+      }
+    }
+  } catch {
+    // ignore JSON parse failure and fall back to error.message
+  }
+  return errObj?.message || "Failed to send email.";
+}
+
 // ─── Email builder (shared with edge function) ──────────────────────────────
 function buildEmail(
   subject: string, headerBg: string, headerTitle: string, headerSubtitle: string,
   body: string, ctaText?: string, ctaUrl?: string, footer?: string
 ) {
   return `<!DOCTYPE html>
-<html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${subject}</title></head>
+<html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(subject)}</title></head>
 <body style="margin:0;padding:0;background:#f4f4f7;font-family:Inter,'Segoe UI',Arial,sans-serif;">
   <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f4f4f7;padding:32px 0;">
     <tr><td align="center">
@@ -150,6 +174,7 @@ const Admin = () => {
   const [nlFooter, setNlFooter] = useState("");
   const [nlPreview, setNlPreview] = useState(false);
   const [nlSending, setNlSending] = useState(false);
+  const [nlProgress, setNlProgress] = useState<{ processed: number; total: number } | null>(null);
   const [nlTestSending, setNlTestSending] = useState(false);
 
   // Email templates — load from DB, fall back to defaults
@@ -289,29 +314,93 @@ const Admin = () => {
       return;
     }
     setNlSending(true);
+    setNlProgress(null);
     try {
-      const { data, error } = await supabase.functions.invoke("send-email", {
-        body: {
-          type: "broadcast",
-          data: {
-            subject: nlSubject.trim(),
-            message: `<p style="white-space:pre-wrap;">${nlBody.trim()}</p>`,
-            wrap: true,
+      const BATCH_SIZE = 10;
+      let offset = 0;
+      let hasMore = true;
+      let totalSent = 0;
+      let totalFailed = 0;
+      let totalUsers = 0;
+      const sampleErrors: string[] = [];
+
+      while (hasMore) {
+        const { data, error } = await supabase.functions.invoke("send-email", {
+          body: {
+            type: "broadcast",
+            data: {
+              subject: nlSubject.trim(),
+              message: nlBody.trim(),
+              isPlainText: true,
+              wrap: true,
+              offset,
+              limit: BATCH_SIZE,
+            },
           },
-        },
-      });
-      if (error) throw new Error(error.message);
-      if (data?.error) throw new Error(data.error);
-      const { sent = 0, failed = 0, total = 0 } = data ?? {};
+        });
+
+        if (error) {
+          throw new Error(await extractFunctionErrorMessage(error));
+        }
+        if (data?.error) {
+          throw new Error(data.error);
+        }
+
+        const batchSent = Number(data?.sent ?? 0);
+        const batchFailed = Number(data?.failed ?? 0);
+        const batchProcessed = Number(data?.processed ?? (batchSent + batchFailed));
+        totalUsers = Number(data?.total ?? totalUsers);
+        totalSent += batchSent;
+        totalFailed += batchFailed;
+
+        if (Array.isArray(data?.errors)) {
+          for (const msg of data.errors) {
+            if (typeof msg === "string" && sampleErrors.length < 3 && !sampleErrors.includes(msg)) {
+              sampleErrors.push(msg);
+            }
+          }
+        }
+
+        offset = typeof data?.nextOffset === "number" ? data.nextOffset : offset + batchProcessed;
+        hasMore = Boolean(data?.hasMore) && batchProcessed > 0;
+        setNlProgress({ processed: Math.min(offset, totalUsers), total: totalUsers });
+      }
+
+      if (totalUsers === 0) {
+        toast({
+          title: "No eligible recipients",
+          description: "There are no active users with an email address opted in to receive broadcasts.",
+          variant: "destructive",
+        });
+        return;
+      }
+
+      if (totalSent === 0 && totalFailed > 0) {
+        toast({
+          title: "Broadcast failed",
+          description: sampleErrors[0] || `Failed to deliver to all ${totalFailed} users.`,
+          variant: "destructive",
+        });
+        return;
+      }
+
       toast({
-        title: "Broadcast sent! 🎉",
-        description: `Delivered to ${sent} of ${total} users${failed > 0 ? ` (${failed} failed)` : ""}.`,
+        title: totalFailed > 0 ? "Broadcast finished with warnings" : "Broadcast sent! 🎉",
+        description:
+          totalFailed > 0
+            ? `Delivered to ${totalSent} of ${totalUsers} users (${totalFailed} failed${sampleErrors[0] ? `: ${sampleErrors[0]}` : ""}).`
+            : `Delivered to ${totalSent} of ${totalUsers} users.`,
+        variant: totalFailed > 0 ? "destructive" : "default",
       });
-      setNlSubject(""); setNlBody(""); setNlPreview(false);
-    } catch (err: any) {
-      toast({ title: "Error", description: err.message, variant: "destructive" });
+      setNlSubject("");
+      setNlBody("");
+      setNlPreview(false);
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Failed to send broadcast.";
+      toast({ title: "Broadcast error", description: message, variant: "destructive" });
     } finally {
       setNlSending(false);
+      setNlProgress(null);
     }
   };
 
@@ -326,8 +415,8 @@ const Admin = () => {
     }
     setNlTestSending(true);
     try {
-      const name = user.user_metadata?.full_name?.split(" ")[0] || "Admin";
-      const sampleBody = `<p style="white-space:pre-wrap;">${nlBody.trim().replace(/{{name}}/g, name)}</p>`;
+      const name = escapeHtml(user.user_metadata?.full_name?.split(" ")[0] || "Admin");
+      const sampleBody = `<p style="white-space:pre-wrap;">${escapeHtml(nlBody.trim()).replace(/\{\{name\}\}/g, name)}</p>`;
       const html = buildEmail(
         `[TEST] ${nlSubject.trim()}`,
         "linear-gradient(135deg,#6c47ff 0%,#a78bfa 100%)",
@@ -347,14 +436,15 @@ const Admin = () => {
           },
         },
       });
-      if (error) throw new Error(error.message);
+      if (error) throw new Error(await extractFunctionErrorMessage(error));
       if (data?.error) throw new Error(data.error);
       toast({
         title: "Test email sent! ✉️",
         description: `Delivered test broadcast to ${user.email}. Check your inbox!`,
       });
-    } catch (err: any) {
-      toast({ title: "Error sending test email", description: err.message, variant: "destructive" });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Failed to send test email.";
+      toast({ title: "Error sending test email", description: message, variant: "destructive" });
     } finally {
       setNlTestSending(false);
     }
@@ -524,6 +614,7 @@ const Admin = () => {
                   </p>
                   <iframe
                     title="email-preview"
+                    sandbox=""
                     className="w-full"
                     style={{ height: 420, border: "none" }}
                     srcDoc={buildEmail(
@@ -531,7 +622,7 @@ const Admin = () => {
                       "linear-gradient(135deg,#6c47ff 0%,#a78bfa 100%)",
                       "StudyFlow Announcement",
                       "",
-                      `<p style="white-space:pre-wrap;">${nlBody.replace(/{{name}}/g, "Alex Johnson")}</p>`,
+                      `<p style="white-space:pre-wrap;">${escapeHtml(nlBody).replace(/\{\{name\}\}/g, "Alex Johnson")}</p>`,
                       "Open StudyFlow",
                       "https://www.nexgenu.cyou/dashboard"
                     )}
@@ -547,7 +638,10 @@ const Admin = () => {
                   className="gradient-primary text-primary-foreground"
                 >
                   {nlSending ? (
-                    <><Loader2 className="mr-2 h-4 w-4 animate-spin" /> Sending…</>
+                    <>
+                      <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                      {nlProgress ? `Sending ${nlProgress.processed}/${nlProgress.total}…` : "Sending…"}
+                    </>
                   ) : (
                     <><Send className="mr-2 h-4 w-4" /> Send to All Users</>
                   )}

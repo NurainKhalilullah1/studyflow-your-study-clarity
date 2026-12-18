@@ -257,15 +257,15 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     };
   }, [handleInactivityExpiry]);
 
-  const markSessionVerified = (targetUserId?: string) => {
-    const id = targetUserId || user?.id || session?.user?.id;
+  const markSessionVerified = useCallback((targetUserId?: string) => {
+    const id = targetUserId || userRef.current?.id || sessionRef.current?.user?.id;
     if (id) {
       const now = Date.now().toString();
       localStorage.setItem(getVerifiedKey(id), now);
       localStorage.setItem(getLastActiveKey(id), now);
     }
     setIsSessionVerified(true);
-  };
+  }, []);
 
   const clearSessionVerified = (targetUserId?: string) => {
     const id = targetUserId || user?.id || session?.user?.id;
@@ -283,32 +283,71 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     }
   };
 
-  const sendVerificationCode = async (email: string, purpose = "signin", name?: string) => {
-    try {
-      const { data, error } = await supabase.functions.invoke("auth-verification", {
-        body: { action: "send", email, purpose, name },
-      });
+  const inFlightVerificationRef = useRef<
+    Map<string, Promise<{ ok: boolean; error?: string; cooldown?: boolean; message?: string }>>
+  >(new Map());
 
-      if (error) {
-        return { ok: false, error: error.message || "Failed to send verification code." };
+  const parseFunctionError = async (error: unknown, fallback: string) => {
+    const errObj = error as { message?: string; context?: { json?: () => Promise<Record<string, unknown>> } };
+    try {
+      if (errObj?.context && typeof errObj.context.json === "function") {
+        const payload = await errObj.context.json();
+        return {
+          error: typeof payload?.error === "string" ? payload.error : errObj.message || fallback,
+          cooldown: Boolean(payload?.cooldown),
+        };
       }
-      if (data?.error) {
-        return { ok: false, error: data.error, cooldown: data.cooldown };
-      }
-      return { ok: true, message: data?.message };
-    } catch (err: any) {
-      return { ok: false, error: err.message || "Network error while requesting verification code." };
+    } catch {
+      // ignore body parse errors
     }
+    return {
+      error: errObj?.message || fallback,
+      cooldown: false,
+    };
   };
 
-  const verifyCode = async (email: string, code: string) => {
+  const sendVerificationCode = useCallback(async (email: string, purpose = "signin", name?: string) => {
+    const normalizedEmail = email.trim().toLowerCase();
+    const existingRequest = inFlightVerificationRef.current.get(normalizedEmail);
+    if (existingRequest) {
+      return existingRequest;
+    }
+
+    const requestPromise = (async () => {
+      try {
+        const { data, error } = await supabase.functions.invoke("auth-verification", {
+          body: { action: "send", email: normalizedEmail, purpose, name },
+        });
+
+        if (error) {
+          const parsed = await parseFunctionError(error, "Failed to send verification code.");
+          return { ok: false, error: parsed.error, cooldown: parsed.cooldown };
+        }
+        if (data?.error) {
+          return { ok: false, error: data.error, cooldown: Boolean(data.cooldown) };
+        }
+        return { ok: true, message: data?.message };
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : "Network error while requesting verification code.";
+        return { ok: false, error: message };
+      } finally {
+        inFlightVerificationRef.current.delete(normalizedEmail);
+      }
+    })();
+
+    inFlightVerificationRef.current.set(normalizedEmail, requestPromise);
+    return requestPromise;
+  }, []);
+
+  const verifyCode = useCallback(async (email: string, code: string) => {
     try {
       const { data, error } = await supabase.functions.invoke("auth-verification", {
-        body: { action: "verify", email, code },
+        body: { action: "verify", email: email.trim().toLowerCase(), code },
       });
 
       if (error) {
-        return { ok: false, error: error.message || "Verification request failed." };
+        const parsed = await parseFunctionError(error, "Verification request failed.");
+        return { ok: false, error: parsed.error };
       }
       if (data?.error) {
         return { ok: false, error: data.error };
@@ -318,10 +357,11 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
         return { ok: true };
       }
       return { ok: false, error: "Verification was not confirmed." };
-    } catch (err: any) {
-      return { ok: false, error: err.message || "Network error while verifying code." };
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Network error while verifying code.";
+      return { ok: false, error: message };
     }
-  };
+  }, [markSessionVerified]);
 
   const signUp = async (email: string, password: string) => {
     const { error } = await supabase.auth.signUp({

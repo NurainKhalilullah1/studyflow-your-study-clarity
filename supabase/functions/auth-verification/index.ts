@@ -10,6 +10,10 @@ const corsHeaders = {
 const CODE_EXPIRY_MINUTES = 10;
 const RESEND_COOLDOWN_SECONDS = 45;
 const MAX_ATTEMPTS = 5;
+const IN_FLIGHT_LOCK_MS = 15_000;
+
+// Per-isolate in-flight lock to block concurrent duplicate sends
+const inFlightSends = new Map<string, number>();
 
 // ── Brand colours matching StudyFlow's design system ─────────────────────────
 const BRAND       = "#5B4FDB"; // primary
@@ -21,7 +25,18 @@ const TEXT_DARK   = "#0F172A"; // slate-900 foreground
 const TEXT_MUTED  = "#64748B"; // slate-500 muted text
 
 function generateCode(): string {
-  return Math.floor(100000 + Math.random() * 900000).toString();
+  const randomBuffer = new Uint32Array(1);
+  crypto.getRandomValues(randomBuffer);
+  return (100000 + (randomBuffer[0] % 900000)).toString();
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 function getPurposeDescription(purpose: string): string {
@@ -53,6 +68,7 @@ The StudyFlow Team`;
 
 function buildEmailHtml(name: string, code: string, purpose: string, expiresInMinutes: number): string {
   const actionText = getPurposeDescription(purpose);
+  const safeName = escapeHtml(name);
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -89,7 +105,7 @@ function buildEmailHtml(name: string, code: string, purpose: string, expiresInMi
           <tr>
             <td style="padding:36px 36px 28px;">
               <h1 style="margin:0 0 12px;color:${TEXT_DARK};font-size:20px;font-weight:700;">
-                Hello ${name},
+                Hello ${safeName},
               </h1>
               <p style="margin:0 0 24px;color:${TEXT_MUTED};font-size:15px;line-height:1.6;">
                 Use the verification code below to <strong style="color:${TEXT_DARK};">${actionText}</strong>. This code is valid for <strong>${expiresInMinutes} minutes</strong>.
@@ -176,18 +192,9 @@ Deno.serve(async (req: Request) => {
 
     // ── ACTION: SEND VERIFICATION CODE ──────────────────────────────────────
     if (action === "send") {
-      // 1. Rate-limit: check cooldown
-      const cooldownThreshold = new Date(Date.now() - RESEND_COOLDOWN_SECONDS * 1000).toISOString();
-      const { data: recentCodes } = await supabaseAdmin
-        .from("auth_verification_codes")
-        .select("id, created_at")
-        .eq("email", normalizedEmail)
-        .eq("used", false)
-        .gt("created_at", cooldownThreshold)
-        .order("created_at", { ascending: false })
-        .limit(1);
-
-      if (recentCodes && recentCodes.length > 0) {
+      // 0. Per-isolate in-flight deduplication for simultaneous duplicate requests
+      const lockTimestamp = inFlightSends.get(normalizedEmail);
+      if (lockTimestamp && Date.now() - lockTimestamp < IN_FLIGHT_LOCK_MS) {
         return new Response(
           JSON.stringify({
             error: `Please wait ${RESEND_COOLDOWN_SECONDS} seconds before requesting another code.`,
@@ -196,90 +203,149 @@ Deno.serve(async (req: Request) => {
           { status: 429, headers: { ...corsHeaders, "Content-Type": "application/json" } }
         );
       }
+      inFlightSends.set(normalizedEmail, Date.now());
 
-      // 2. Invalidate all previous unused codes for this email
-      await supabaseAdmin
-        .from("auth_verification_codes")
-        .update({ used: true })
-        .eq("email", normalizedEmail)
-        .eq("used", false);
+      try {
+        // 1. Rate-limit: check cooldown across all recent codes for this email
+        const cooldownThreshold = new Date(Date.now() - RESEND_COOLDOWN_SECONDS * 1000).toISOString();
+        const { data: recentCodes } = await supabaseAdmin
+          .from("auth_verification_codes")
+          .select("id, created_at")
+          .eq("email", normalizedEmail)
+          .gt("created_at", cooldownThreshold)
+          .order("created_at", { ascending: false })
+          .limit(1);
 
-      // 3. Generate & store new code
-      const newCode   = generateCode();
-      const expiresAt = new Date(Date.now() + CODE_EXPIRY_MINUTES * 60 * 1000).toISOString();
+        if (recentCodes && recentCodes.length > 0) {
+          return new Response(
+            JSON.stringify({
+              error: `Please wait ${RESEND_COOLDOWN_SECONDS} seconds before requesting another code.`,
+              cooldown: true,
+            }),
+            { status: 429, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+          );
+        }
 
-      const { error: insertError } = await supabaseAdmin
-        .from("auth_verification_codes")
-        .insert({
-          email:        normalizedEmail,
-          code:         newCode,
-          purpose,
-          attempts:     0,
-          max_attempts: MAX_ATTEMPTS,
-          used:         false,
-          expires_at:   expiresAt,
-        });
+        // 2. Generate & store new code first, then detect distributed race conditions
+        const newCode   = generateCode();
+        const expiresAt = new Date(Date.now() + CODE_EXPIRY_MINUTES * 60 * 1000).toISOString();
 
-      if (insertError) {
-        console.error("Error inserting verification code:", insertError);
-        return new Response(
-          JSON.stringify({ error: "Failed to generate verification code. Please try again." }),
-          { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-        );
-      }
+        const { data: insertedRow, error: insertError } = await supabaseAdmin
+          .from("auth_verification_codes")
+          .insert({
+            email:        normalizedEmail,
+            code:         newCode,
+            purpose,
+            attempts:     0,
+            max_attempts: MAX_ATTEMPTS,
+            used:         false,
+            expires_at:   expiresAt,
+          })
+          .select("id, created_at")
+          .single();
 
-      const displayName = name || "Student";
-      console.log(`[StudyFlow Auth] OTP generated for ${normalizedEmail}. Purpose: ${purpose}`);
+        if (insertError || !insertedRow) {
+          console.error("Error inserting verification code:", insertError);
+          return new Response(
+            JSON.stringify({ error: "Failed to generate verification code. Please try again." }),
+            { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+          );
+        }
 
-      // 4. Send email via Gmail SMTP with anti-spam optimizations
-      let emailSent = false;
+        // Check if another concurrent isolate inserted a code in the same cooldown window first
+        const { data: windowCodes } = await supabaseAdmin
+          .from("auth_verification_codes")
+          .select("id, created_at")
+          .eq("email", normalizedEmail)
+          .gt("created_at", cooldownThreshold)
+          .order("created_at", { ascending: true })
+          .order("id", { ascending: true });
 
-      if (gmailUser && gmailAppPassword) {
-        try {
+        if (windowCodes && windowCodes.length > 1 && windowCodes[0].id !== insertedRow.id) {
+          // Another request already won the race — discard our duplicate row without sending email
+          await supabaseAdmin
+            .from("auth_verification_codes")
+            .update({ used: true })
+            .eq("id", insertedRow.id);
+
+          return new Response(
+            JSON.stringify({
+              error: `Please wait ${RESEND_COOLDOWN_SECONDS} seconds before requesting another code.`,
+              cooldown: true,
+            }),
+            { status: 429, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+          );
+        }
+
+        // 3. Invalidate all older unused codes (excluding the newly inserted winning row)
+        await supabaseAdmin
+          .from("auth_verification_codes")
+          .update({ used: true })
+          .eq("email", normalizedEmail)
+          .eq("used", false)
+          .neq("id", insertedRow.id);
+
+        const displayName = (typeof name === "string" && name.trim()) ? name.trim() : "Student";
+        console.log(`[StudyFlow Auth] OTP generated for ${normalizedEmail}. Purpose: ${purpose}`);
+
+        // 4. Send email via Gmail SMTP with anti-spam optimizations
+        let emailSent = false;
+
+        if (gmailUser && gmailAppPassword) {
           const transporter = nodemailer.createTransport({
             service: "gmail",
             auth: {
               user: gmailUser,
               pass: gmailAppPassword,
             },
+            connectionTimeout: 15000,
+            greetingTimeout: 15000,
+            socketTimeout: 20000,
           });
 
-          // Subject line following standard security patterns (like Google, Apple, Slack)
-          const subject = `${newCode} is your StudyFlow verification code`;
-          const textBody = buildEmailText(displayName, newCode, purpose, CODE_EXPIRY_MINUTES);
-          const htmlBody = buildEmailHtml(displayName, newCode, purpose, CODE_EXPIRY_MINUTES);
+          try {
+            // Subject line following standard security patterns (like Google, Apple, Slack)
+            const subject = `${newCode} is your StudyFlow verification code`;
+            const textBody = buildEmailText(displayName, newCode, purpose, CODE_EXPIRY_MINUTES);
+            const htmlBody = buildEmailHtml(displayName, newCode, purpose, CODE_EXPIRY_MINUTES);
 
-          await transporter.sendMail({
-            from: `StudyFlow <${gmailUser}>`,
-            replyTo: gmailUser,
-            to: normalizedEmail,
-            subject,
-            text: textBody,
-            html: htmlBody,
-            headers: {
-              "X-Auto-Response-Suppress": "OOF, AutoReply",
-            },
-          });
+            await transporter.sendMail({
+              from: `StudyFlow <${gmailUser}>`,
+              replyTo: gmailUser,
+              to: normalizedEmail,
+              subject,
+              text: textBody,
+              html: htmlBody,
+              headers: {
+                "X-Auto-Response-Suppress": "OOF, AutoReply",
+              },
+            });
 
-          emailSent = true;
-          console.log(`[Gmail SMTP] Email successfully delivered to ${normalizedEmail}`);
-        } catch (mailErr: any) {
-          // Code is already saved — don't fail the request, just log
-          console.error("[Gmail SMTP] Failed to send email:", mailErr.message);
+            emailSent = true;
+            console.log(`[Gmail SMTP] Email successfully delivered to ${normalizedEmail}`);
+          } catch (mailErr: unknown) {
+            const errMessage = mailErr instanceof Error ? mailErr.message : String(mailErr);
+            // Code is already saved — don't fail the request, just log
+            console.error("[Gmail SMTP] Failed to send email:", errMessage);
+          } finally {
+            transporter.close();
+          }
+        } else {
+          console.warn("[Gmail SMTP] GMAIL_USER or GMAIL_APP_PASSWORD secret not set. Email not sent.");
         }
-      } else {
-        console.warn("[Gmail SMTP] GMAIL_USER or GMAIL_APP_PASSWORD secret not set. Email not sent.");
-      }
 
-      return new Response(
-        JSON.stringify({
-          ok:           true,
-          message:      "Verification code sent successfully.",
-          email_sent:   emailSent,
-          expires_in_minutes: CODE_EXPIRY_MINUTES,
-        }),
-        { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-      );
+        return new Response(
+          JSON.stringify({
+            ok:           true,
+            message:      "Verification code sent successfully.",
+            email_sent:   emailSent,
+            expires_in_minutes: CODE_EXPIRY_MINUTES,
+          }),
+          { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+        );
+      } finally {
+        inFlightSends.delete(normalizedEmail);
+      }
     }
 
     // ── ACTION: VERIFY CODE ──────────────────────────────────────────────────

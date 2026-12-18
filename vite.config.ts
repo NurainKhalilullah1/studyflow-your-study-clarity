@@ -6,8 +6,9 @@ import { componentTagger } from "lovable-tagger";
 // https://vitejs.dev/config/
 export default defineConfig(({ mode }) => ({
   server: {
-    host: "::",
-    port: 8080,
+    host: "0.0.0.0",
+    port: 3000,
+    allowedHosts: true,
   },
   plugins: [
     react(),
@@ -19,7 +20,7 @@ export default defineConfig(({ mode }) => ({
       name: "html-env-replace",
       transformIndexHtml(html: string) {
         const fallbacks: Record<string, string> = {
-          VITE_APP_URL: "http://localhost:8080",
+          VITE_APP_URL: "",
         };
         return html.replace(/%VITE_([A-Z0-9_]+)%/g, (_match, key) => {
           return process.env[`VITE_${key}`] ?? fallbacks[`VITE_${key}`] ?? _match;

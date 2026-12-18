@@ -9,11 +9,115 @@ const SUPABASE_PUBLISHABLE_KEY = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY;
 // Import the supabase client like this:
 // import { supabase } from "@/integrations/supabase/client";
 
-export const supabase = createClient<Database>(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
-  auth: {
-    storage: capacitorStorage,
-    persistSession: true,
-    autoRefreshToken: true,
-    detectSessionInUrl: true,
-  }
-});
+function createMockSupabaseClient() {
+  console.warn("[AI Studio] Supabase env vars not configured — using offline mock client");
+
+  const createQueryBuilder = () => {
+    let singleMode = false;
+    const resolveResult = () => ({
+      data: singleMode ? null : [],
+      error: null,
+      count: 0,
+    });
+
+    const builder: Record<string, unknown> = {
+      select: () => builder,
+      insert: () => builder,
+      update: () => builder,
+      upsert: () => builder,
+      delete: () => builder,
+      eq: () => builder,
+      neq: () => builder,
+      gt: () => builder,
+      gte: () => builder,
+      lt: () => builder,
+      lte: () => builder,
+      like: () => builder,
+      ilike: () => builder,
+      is: () => builder,
+      in: () => builder,
+      contains: () => builder,
+      containedBy: () => builder,
+      or: () => builder,
+      not: () => builder,
+      filter: () => builder,
+      match: () => builder,
+      order: () => builder,
+      limit: () => builder,
+      range: () => builder,
+      single: () => {
+        singleMode = true;
+        return builder;
+      },
+      maybeSingle: () => {
+        singleMode = true;
+        return builder;
+      },
+      then: (
+        onFulfilled: (value: ReturnType<typeof resolveResult>) => unknown,
+        onRejected?: (reason: unknown) => unknown
+      ) => Promise.resolve(resolveResult()).then(onFulfilled, onRejected),
+    };
+    return builder;
+  };
+
+  const createChannel = () => {
+    const channel: Record<string, unknown> = {
+      on: () => channel,
+      subscribe: () => channel,
+      unsubscribe: async () => "ok",
+      send: async () => "ok",
+      track: async () => "ok",
+      untrack: async () => "ok",
+    };
+    return channel;
+  };
+
+  const notConfiguredError = { message: "Supabase is not configured in this environment." };
+
+  return {
+    auth: {
+      getSession: async () => ({ data: { session: null }, error: null }),
+      getUser: async () => ({ data: { user: null }, error: null }),
+      onAuthStateChange: () => ({ data: { subscription: { unsubscribe: () => {} } } }),
+      signUp: async () => ({ data: { user: null, session: null }, error: notConfiguredError }),
+      signInWithPassword: async () => ({ data: { user: null, session: null }, error: notConfiguredError }),
+      signInWithOAuth: async () => ({ data: { provider: "google", url: null }, error: notConfiguredError }),
+      signInWithIdToken: async () => ({ data: { user: null, session: null }, error: notConfiguredError }),
+      resetPasswordForEmail: async () => ({ data: {}, error: notConfiguredError }),
+      updateUser: async () => ({ data: { user: null }, error: notConfiguredError }),
+      setSession: async () => ({ data: { user: null, session: null }, error: null }),
+      signOut: async () => ({ error: null }),
+    },
+    from: () => createQueryBuilder(),
+    rpc: async () => ({ data: null, error: null }),
+    functions: {
+      invoke: async () => ({ data: null, error: notConfiguredError }),
+    },
+    channel: () => createChannel(),
+    removeChannel: async () => "ok",
+    removeAllChannels: async () => [],
+    storage: {
+      from: () => ({
+        upload: async () => ({ data: null, error: notConfiguredError }),
+        download: async () => ({ data: null, error: notConfiguredError }),
+        remove: async () => ({ data: null, error: null }),
+        list: async () => ({ data: [], error: null }),
+        getPublicUrl: (path: string) => ({ data: { publicUrl: path || "" } }),
+        createSignedUrl: async () => ({ data: null, error: notConfiguredError }),
+      }),
+    },
+  } as unknown as ReturnType<typeof createClient<Database>>;
+}
+
+export const supabase =
+  SUPABASE_URL && SUPABASE_PUBLISHABLE_KEY
+    ? createClient<Database>(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
+        auth: {
+          storage: capacitorStorage,
+          persistSession: true,
+          autoRefreshToken: true,
+          detectSessionInUrl: true,
+        },
+      })
+    : createMockSupabaseClient();
